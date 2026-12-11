@@ -1,4 +1,7 @@
 import datetime
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
 import pandas as pd
 import plotly.express as px
 import streamlit as st
@@ -12,7 +15,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Mobile-friendly styling
+# Mobile-friendly styling with smaller metric font
 st.markdown(
     """
     <style>
@@ -23,7 +26,10 @@ st.markdown(
             padding-right: 1rem;
         }
         [data-testid="stMetricValue"] {
-            font-size: clamp(1.2rem, 3.8vw, 1.95rem);
+            font-size: clamp(0.95rem, 2.4vw, 1.25rem) !important;
+        }
+        [data-testid="stMetricDelta"] {
+            font-size: 0.78rem !important;
         }
         .stTabs [data-baseweb="tab-list"] {
             gap: 0.45rem;
@@ -105,10 +111,6 @@ def fetch_price_history(
 
 @st.cache_data(ttl=1800)
 def fetch_commodity_news(query: str, max_items: int = 6):
-  import urllib.parse
-  import urllib.request
-  import xml.etree.ElementTree as ET
-
   encoded_q = urllib.parse.quote(query)
   url = (
       f"https://news.google.com/rss/search?q={encoded_q}&hl=en-US&gl=US&ceid=US:en"
@@ -157,6 +159,40 @@ def fetch_commodity_news(query: str, max_items: int = 6):
   return items
 
 
+@st.cache_data(ttl=2592000)  # Cached ~30 days for monthly news-based refresh
+def fetch_monthly_premium_news(query: str, max_items: int = 5):
+  return fetch_commodity_news(query, max_items=max_items)
+
+
+def compute_monthly_news_delta(items: list[dict]) -> tuple[int, str]:
+  """Estimate a modest monthly adjustment ($/MT) from news keywords."""
+  up_words = {
+      "surge", "surges", "rally", "rallies", "rise", "rises", "higher", "record",
+      "shortage", "deficit", "tight", "squeeze", "tariff", "tariffs", "duty",
+      "power", "energy", "premium", "premiums",
+  }
+  down_words = {
+      "fall", "falls", "drop", "drops", "slump", "plunge", "lower", "weak",
+      "surplus", "glut", "eases", "easing", "calm", "discount",
+  }
+  score = 0
+  for art in items:
+    tokens = {
+        w.strip(".,:;!?()\"'“”‘’[]").lower() for w in art["title"].split()
+    }
+    score += len(tokens & up_words) - len(tokens & down_words)
+
+  # Clamp shift to a realistic +/- $120/MT monthly news estimate
+  shift = max(-120, min(120, score * 25))
+  if shift > 0:
+    direction = f"+${shift}/MT upward news pressure"
+  elif shift < 0:
+    direction = f"-${abs(shift)}/MT downward news pressure"
+  else:
+    direction = "$0/MT neutral news signal"
+  return shift, direction
+
+
 def analyze_sentiment_and_brief(commodity: str, items: list[dict]):
   bullish_words = {
       "surge", "surges", "rally", "rallies", "gain", "gains", "rise", "rises",
@@ -168,52 +204,80 @@ def analyze_sentiment_and_brief(commodity: str, items: list[dict]):
       "low", "weak", "slowdown", "surplus", "glut", "bearish", "loss", "losses",
       "concerns", "fears", "tariff", "tariffs", "drag", "slides", "weighs",
   }
-  theme_keywords = {
-      "Inventories & Warehouses": {"inventory", "inventories", "stock", "stocks", "warehouse", "lme", "comex", "shfe"},
-      "Tariffs & Trade Policy": {"tariff", "tariffs", "duty", "duties", "trade", "import", "imports", "export", "exports"},
-      "Supply & Smelters": {"supply", "mine", "mining", "smelter", "smelters", "output", "production", "deficit", "shortage"},
-      "Demand & Macro": {"demand", "china", "industrial", "manufacturing", "economy", "economic", "growth"},
+  theme_map = {
+      "Inventories & Warehouses": (
+          {"inventory", "inventories", "stock", "stocks", "warehouse", "lme", "comex", "shfe"},
+          "exchange inventories and warehouse stock moves",
+      ),
+      "Tariffs & Trade Policy": (
+          {"tariff", "tariffs", "duty", "duties", "trade", "import", "imports", "export", "exports"},
+          "trade policies, import/export flows, and tariffs",
+      ),
+      "Supply & Smelters": (
+          {"supply", "mine", "mining", "smelter", "smelters", "output", "production", "deficit", "shortage"},
+          "mine/smelter supply conditions and availability",
+      ),
+      "Demand & Macro": (
+          {"demand", "china", "industrial", "manufacturing", "economy", "economic", "growth", "fed", "rate", "rates"},
+          "industrial demand, macro data, and interest rate expectations",
+      ),
   }
 
   if not items:
     return (
         "Neutral / No Live Feed",
         0,
-        f"No recent headlines were returned for {commodity}. Try refreshing later or check exchange feeds directly.",
+        f"Right now there are no recent news headlines available for {commodity}. "
+        "This means there is no fresh media signal to judge whether buyers or sellers are pushing the market. "
+        "Try clicking the button again later to check for updated articles.",
     )
 
   score = 0
-  detected_themes = []
+  found_explanations = []
   for art in items:
     tokens = {
         w.strip(".,:;!?()\"'“”‘’[]").lower() for w in art["title"].split()
     }
     score += len(tokens & bullish_words) - len(tokens & bearish_words)
-    for theme, kw in theme_keywords.items():
-      if (tokens & kw) and theme not in detected_themes:
-        detected_themes.append(theme)
+    for _, (kw, desc) in theme_map.items():
+      if (tokens & kw) and desc not in found_explanations:
+        found_explanations.append(desc)
 
   if score > 1:
     label = "Bullish"
-    stance = "upward pressure and firmer tone across recent headlines"
+    plain_tone = (
+        f"Overall, recent news on {commodity} sounds positive or supportive for prices, "
+        "meaning headlines more often point to firmer demand, tighter supply, or upward price moves."
+    )
   elif score < -1:
     label = "Bearish"
-    stance = "downward pressure or softer sentiment across recent headlines"
+    plain_tone = (
+        f"Overall, recent news on {commodity} sounds cautious or negative for prices, "
+        "meaning headlines more often point to softer demand, rising stocks, or downward price pressure."
+    )
   else:
     label = "Mixed / Neutral"
-    stance = "balanced or conflicting signals across recent headlines"
+    plain_tone = (
+        f"Overall, recent news on {commodity} is mixed or balanced, "
+        "with some stories pointing to strength and others pointing to caution or pullback."
+    )
 
-  themes_txt = (
-      ", ".join(detected_themes[:3])
-      if detected_themes
-      else "general market pricing and trading flows"
+  if found_explanations:
+    drivers_text = (
+        f"The main topics driving the stories are {', '.join(found_explanations[:3])}."
+    )
+  else:
+    drivers_text = (
+        "The headlines focus mostly on day-to-day price action and market trading rather than one single theme."
+    )
+
+  top_story = f'A key recent headline is: "{items[0]["title"]}" ({items[0]["source"]}).'
+
+  detailed_brief = (
+      f"{plain_tone} {drivers_text} {top_story} "
+      "Use the links below to read the full articles and see the exact context behind each move."
   )
-  top_headline = items[0]["title"]
-  brief = (
-      f"**{commodity} Market Snapshot ({label}):** Recent coverage points to {stance}, "
-      f"centered around {themes_txt}. Key headline focus: *{top_headline}*."
-  )
-  return label, score, brief
+  return label, score, detailed_brief
 
 
 def render_commodity_block(
@@ -236,13 +300,14 @@ def render_commodity_block(
         ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
     )
 
-    # Stacked vertically: Latest Quote -> Period Return -> Chart
-    st.metric(
+    # Latest Quote and Period Return side-by-side, chart below
+    m_left, m_right = st.columns(2)
+    m_left.metric(
         label="Latest Quote",
         value=f"${latest_val:,.2f}",
         delta=f"{step_delta:+,.2f}",
     )
-    st.metric(
+    m_right.metric(
         label=f"Period Return ({range_label})",
         value=f"{period_pct:+.2f}%",
     )
@@ -276,7 +341,7 @@ tab_market, tab_premiums, tab_sentiment = st.tabs(
 )
 
 # -------------------------------------------------------------------------
-# TAB 1: MARKET & REAL TREND (Shared controls for both Copper & Aluminum)
+# TAB 1: MARKET & REAL TREND
 # -------------------------------------------------------------------------
 with tab_market:
   today = datetime.date.today()
@@ -345,15 +410,37 @@ with tab_market:
   )
 
 # -------------------------------------------------------------------------
-# TAB 2: CONVERSION PREMIUMS (EU vs America + Volume-Ranked Suppliers)
+# TAB 2: CONVERSION PREMIUMS (EU vs America + Monthly News Estimate)
 # -------------------------------------------------------------------------
 with tab_premiums:
   st.subheader("Regional Conversion Premiums & Volume-Ranked Suppliers")
   st.markdown(
-      "Conversion premiums reflect fabrication, rolling, extrusion, energy, and compliance costs "
-      "added on top of base metal benchmarks. Ranges differ between **EU** and **America** due to "
-      "power costs, mill scale, regional premiums, and trade rules."
+      "Conversion premiums cover fabrication, rolling, extrusion, energy, and compliance costs "
+      "on top of base metal prices, differing between **EU** and **America**."
   )
+
+  cu_m_news = fetch_monthly_premium_news(
+      "copper premium LME tariff energy Europe US", max_items=4
+  )
+  al_m_news = fetch_monthly_premium_news(
+      "aluminum premium LME Midwest tariff energy", max_items=4
+  )
+  cu_shift, cu_shift_desc = compute_monthly_news_delta(cu_m_news)
+  al_shift, al_shift_desc = compute_monthly_news_delta(al_m_news)
+
+  st.info(
+      f"**Monthly News-Based Estimate (refreshed every ~30 days):** "
+      f"Copper adjustment: **{cu_shift_desc}** | Aluminum adjustment: **{al_shift_desc}**. "
+      "Because fabrication premiums are not published as a single live public tick, "
+      "this adjustment is an approximate monthly indicator derived from news keywords."
+  )
+
+  def adjust_range(rng_str: str, shift: int) -> str:
+    # rng_str format: "$950 – $1,350"
+    parts = rng_str.replace("$", "").replace(",", "").split("–")
+    low_v = max(0, int(parts[0].strip()) + shift)
+    high_v = max(low_v + 50, int(parts[1].strip()) + shift)
+    return f"${low_v:,} – ${high_v:,} (base {rng_str})"
 
   st.markdown("### 1. Conversion Premium Benchmarks: EU vs. America (USD / MT)")
   premium_comparison = pd.DataFrame(
@@ -361,34 +448,45 @@ with tab_premiums:
           {
               "Commodity": "Copper",
               "Product Form": "Smooth / Plain Copper Tubes",
-              "EU Conversion Premium ($/MT)": "$950 – $1,350",
-              "America Conversion Premium ($/MT)": "$750 – $1,150",
-              "Key Regional Drivers": "Higher EU power/labor & compliance vs. US/Mexico scale & USMCA logistics",
+              "EU Monthly News-Adjusted ($/MT)": adjust_range("$950 – $1,350", cu_shift),
+              "America Monthly News-Adjusted ($/MT)": adjust_range("$750 – $1,150", cu_shift),
+              "Key Regional Drivers": "EU power/labor & compliance vs. US/Mexico scale & USMCA logistics",
           },
           {
               "Commodity": "Copper",
               "Product Form": "Inner-Grooved / Precision Tubes",
-              "EU Conversion Premium ($/MT)": "$1,250 – $1,700",
-              "America Conversion Premium ($/MT)": "$1,000 – $1,450",
+              "EU Monthly News-Adjusted ($/MT)": adjust_range("$1,250 – $1,700", cu_shift),
+              "America Monthly News-Adjusted ($/MT)": adjust_range("$1,000 – $1,450", cu_shift),
               "Key Regional Drivers": "Tighter tolerances & rifling throughput; Mexico/US scale vs. EU specialty mills",
           },
           {
               "Commodity": "Aluminum",
               "Product Form": "Heat Exchanger Fin Stock / Strip",
-              "EU Conversion Premium ($/MT)": "$700 – $1,050",
-              "America Conversion Premium ($/MT)": "$650 – $950",
+              "EU Monthly News-Adjusted ($/MT)": adjust_range("$700 – $1,050", al_shift),
+              "America Monthly News-Adjusted ($/MT)": adjust_range("$650 – $950", al_shift),
               "Key Regional Drivers": "EU rolling/coating & energy costs vs. North American Midwest premium & mill supply",
           },
           {
               "Commodity": "Aluminum",
               "Product Form": "Microchannel / Extruded Profiles",
-              "EU Conversion Premium ($/MT)": "$1,450 – $2,100",
-              "America Conversion Premium ($/MT)": "$1,300 – $1,900",
+              "EU Monthly News-Adjusted ($/MT)": adjust_range("$1,450 – $2,100", al_shift),
+              "America Monthly News-Adjusted ($/MT)": adjust_range("$1,300 – $1,900", al_shift),
               "Key Regional Drivers": "Die/extrusion complexity, alloy mix, and regional supply-demand balance",
           },
       ]
   )
   st.dataframe(premium_comparison, use_container_width=True, hide_index=True)
+
+  with st.expander("View Monthly News Headlines Used for Adjustment"):
+    c_n1, c_n2 = st.columns(2)
+    with c_n1:
+      st.markdown("**Copper News (Monthly Cache)**")
+      for a in cu_m_news:
+        st.markdown(f"- [{a['title']}]({a['link']}) ({a['source']})")
+    with c_n2:
+      st.markdown("**Aluminum News (Monthly Cache)**")
+      for a in al_m_news:
+        st.markdown(f"- [{a['title']}]({a['link']}) ({a['source']})")
 
   st.markdown("### 2. Major Copper Tube & Fabrication Suppliers (By Volume / Relevance)")
   copper_suppliers = pd.DataFrame(
@@ -415,13 +513,13 @@ with tab_premiums:
   st.dataframe(aluminum_suppliers, use_container_width=True, hide_index=True)
 
 # -------------------------------------------------------------------------
-# TAB 3: SENTIMENT & MARKET NEWS (Situation brief + summaries/links)
+# TAB 3: SENTIMENT & MARKET NEWS (Plain, longer explanation + links)
 # -------------------------------------------------------------------------
 with tab_sentiment:
   st.subheader("Commodity Sentiment & Live Market News")
   st.markdown(
-      "Fetch live headlines for **Copper** and **Aluminum** to view headline sentiment, "
-      "a short market situation summary, and source links."
+      "Click the button below to fetch recent headlines for **Copper** and **Aluminum**, "
+      "read a clear plain-language summary of what is happening, and open the source articles."
   )
 
   fetch_btn = st.button(
