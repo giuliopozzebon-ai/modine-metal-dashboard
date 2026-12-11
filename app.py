@@ -229,7 +229,8 @@ with tab_market:
     step_delta = latest_val - prev_val
     period_pct = ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
 
-    c1, c2, c3, c4 = st.columns(2)
+    c1, c2 = st.columns(2)
+    c3, c4 = st.columns(2)
     c1.metric(
         label=f"Latest Quote ({active_ticker})",
         value=f"${latest_val:,.2f}",
