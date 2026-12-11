@@ -1,13 +1,10 @@
 import datetime
-import urllib.parse
-import urllib.request
-import xml.etree.ElementTree as ET
 import pandas as pd
 import plotly.express as px
 import streamlit as st
 import yfinance as yf
 
-# Page configuration (sidebar starts collapsed; controls live inside Market tab)
+# Page configuration (sidebar starts collapsed)
 st.set_page_config(
     page_title="Metal Market & Conversion Intelligence",
     page_icon="📈",
@@ -74,7 +71,11 @@ def resolve_window(
     span = max((end_dt - start_dt).days, 1)
     return start_dt, end_dt + datetime.timedelta(days=1), span
   span = preset_days[timeframe]
-  return today - datetime.timedelta(days=span), today + datetime.timedelta(days=1), span
+  return (
+      today - datetime.timedelta(days=span),
+      today + datetime.timedelta(days=1),
+      span,
+  )
 
 
 @st.cache_data(ttl=900)
@@ -104,6 +105,10 @@ def fetch_price_history(
 
 @st.cache_data(ttl=1800)
 def fetch_commodity_news(query: str, max_items: int = 6):
+  import urllib.parse
+  import urllib.request
+  import xml.etree.ElementTree as ET
+
   encoded_q = urllib.parse.quote(query)
   url = (
       f"https://news.google.com/rss/search?q={encoded_q}&hl=en-US&gl=US&ceid=US:en"
@@ -211,6 +216,56 @@ def analyze_sentiment_and_brief(commodity: str, items: list[dict]):
   return label, score, brief
 
 
+def render_commodity_block(
+    commodity_name: str,
+    ticker: str,
+    start_d: datetime.date,
+    end_d: datetime.date,
+    interval: str,
+    range_label: str,
+):
+  st.markdown(f"### {commodity_name} ({ticker})")
+  df_hist = fetch_price_history(ticker, start_d, end_d, interval)
+
+  if df_hist is not None and len(df_hist) >= 2:
+    latest_val = float(df_hist["Close"].iloc[-1])
+    prev_val = float(df_hist["Close"].iloc[-2])
+    first_val = float(df_hist["Close"].iloc[0])
+    step_delta = latest_val - prev_val
+    period_pct = (
+        ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
+    )
+
+    # Stacked vertically: Latest Quote -> Period Return -> Chart
+    st.metric(
+        label="Latest Quote",
+        value=f"${latest_val:,.2f}",
+        delta=f"{step_delta:+,.2f}",
+    )
+    st.metric(
+        label=f"Period Return ({range_label})",
+        value=f"{period_pct:+.2f}%",
+    )
+
+    fig = px.line(
+        df_hist,
+        x=df_hist.index,
+        y="Close",
+        title=f"{commodity_name} Price Trend ({range_label})",
+        labels={"index": "Date", "Close": "Price (USD)"},
+    )
+    fig.update_layout(
+        margin=dict(l=10, r=10, t=45, b=10),
+        hovermode="x unified",
+    )
+    st.plotly_chart(fig, use_container_width=True)
+  else:
+    st.error(
+        f"Live market data for {commodity_name} ({ticker}) could not be retrieved "
+        f"for {range_label}. Try another date range or sampling interval."
+    )
+
+
 # Main Tabs
 tab_market, tab_premiums, tab_sentiment = st.tabs(
     [
@@ -221,7 +276,7 @@ tab_market, tab_premiums, tab_sentiment = st.tabs(
 )
 
 # -------------------------------------------------------------------------
-# TAB 1: MARKET & REAL TREND (Self-contained controls + working Custom range)
+# TAB 1: MARKET & REAL TREND (Shared controls for both Copper & Aluminum)
 # -------------------------------------------------------------------------
 with tab_market:
   today = datetime.date.today()
@@ -230,19 +285,13 @@ with tab_market:
   if "custom_end_dt" not in st.session_state:
     st.session_state.custom_end_dt = today
 
-  ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.2, 1.3, 1.5])
+  ctrl_c1, ctrl_c2 = st.columns(2)
   with ctrl_c1:
-    commodity_choice = st.selectbox(
-        "Commodity",
-        ["Copper", "Aluminum"],
-        key="market_commodity",
-    )
-  with ctrl_c2:
     timeframe_choice = st.selectbox(
         "Time Range",
         ["1M", "3M", "6M", "1Y", "2Y", "5Y", "Custom"],
         index=3,  # Default: 1Y
-        key="market_timeframe",
+        key="shared_timeframe",
     )
 
   if timeframe_choice == "Custom":
@@ -257,7 +306,9 @@ with tab_market:
     with d_col2:
       st.session_state.custom_end_dt = st.date_input(
           "End Date",
-          value=max(st.session_state.custom_end_dt, st.session_state.custom_start_dt),
+          value=max(
+              st.session_state.custom_end_dt, st.session_state.custom_start_dt
+          ),
           min_value=st.session_state.custom_start_dt,
           max_value=today,
           key="custom_end_picker",
@@ -270,81 +321,28 @@ with tab_market:
   )
   default_freq = auto_sampling_interval(total_days)
 
-  with ctrl_c3:
+  with ctrl_c2:
     freq_options = ["1d", "1wk", "1mo"]
     sampling_interval = st.selectbox(
         "Sampling Frequency",
         freq_options,
         index=freq_options.index(default_freq),
-        help="Auto-selected based on span (daily up to ~2Y); switch anytime.",
-        key="market_sampling_freq",
+        key="shared_sampling_freq",
     )
-
-  ticker_map = {
-      "Copper": "HG=F",
-      "Aluminum": "ALI=F",
-  }
-  active_ticker = ticker_map[commodity_choice]
 
   range_label = (
       f"{start_date.isoformat()} to {(end_date - datetime.timedelta(days=1)).isoformat()}"
       if timeframe_choice == "Custom"
       else timeframe_choice
   )
-  st.subheader(f"{commodity_choice} Price Trend ({range_label})")
 
-  df_hist = fetch_price_history(
-      active_ticker, start_date, end_date, sampling_interval
+  render_commodity_block(
+      "Copper", "HG=F", start_date, end_date, sampling_interval, range_label
   )
-
-  if df_hist is not None and len(df_hist) >= 2:
-    latest_val = float(df_hist["Close"].iloc[-1])
-    prev_val = float(df_hist["Close"].iloc[-2])
-    first_val = float(df_hist["Close"].iloc[0])
-    step_delta = latest_val - prev_val
-    period_pct = (
-        ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
-    )
-
-    m1, m2 = st.columns(2)
-    m1.metric(
-        label=f"Latest Quote ({active_ticker})",
-        value=f"${latest_val:,.2f}",
-        delta=f"{step_delta:+,.2f} vs prev bar",
-    )
-    m2.metric(
-        label=f"Period Return ({range_label})",
-        value=f"{period_pct:+.2f}%",
-    )
-
-    m3, m4 = st.columns(2)
-    m3.metric(
-        label="Sampling Frequency",
-        value=sampling_interval,
-    )
-    m4.metric(
-        label="Data Points",
-        value=str(len(df_hist)),
-    )
-
-    fig = px.line(
-        df_hist,
-        x=df_hist.index,
-        y="Close",
-        title=f"{commodity_choice} ({active_ticker}) — {sampling_interval} bars",
-        labels={"index": "Date", "Close": "Price (USD)"},
-    )
-    fig.update_layout(
-        margin=dict(l=10, r=10, t=45, b=10),
-        hovermode="x unified",
-    )
-    st.plotly_chart(fig, use_container_width=True)
-  else:
-    st.error(
-        f"Live market data for {commodity_choice} ({active_ticker}) could not be retrieved "
-        f"for {range_label} with interval '{sampling_interval}'. "
-        "Try another date range or sampling interval."
-    )
+  st.divider()
+  render_commodity_block(
+      "Aluminum", "ALI=F", start_date, end_date, sampling_interval, range_label
+  )
 
 # -------------------------------------------------------------------------
 # TAB 2: CONVERSION PREMIUMS (EU vs America + Volume-Ranked Suppliers)
