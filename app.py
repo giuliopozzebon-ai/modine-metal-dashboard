@@ -7,7 +7,7 @@ import plotly.express as px
 import streamlit as st
 import yfinance as yf
 
-# Page configuration (mobile-friendly wide layout)
+# Page configuration (sidebar starts collapsed; controls live inside Market tab)
 st.set_page_config(
     page_title="Metal Market & Conversion Intelligence",
     page_icon="📈",
@@ -15,21 +15,21 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Mobile-responsive CSS adjustments
+# Mobile-friendly styling
 st.markdown(
     """
     <style>
         .block-container {
-            padding-top: 1.25rem;
+            padding-top: 1.15rem;
             padding-bottom: 2rem;
             padding-left: 1rem;
             padding-right: 1rem;
         }
         [data-testid="stMetricValue"] {
-            font-size: clamp(1.25rem, 4vw, 2rem);
+            font-size: clamp(1.2rem, 3.8vw, 1.95rem);
         }
         .stTabs [data-baseweb="tab-list"] {
-            gap: 0.5rem;
+            gap: 0.45rem;
             flex-wrap: wrap;
         }
         .stTabs [data-baseweb="tab"] {
@@ -46,50 +46,20 @@ st.caption(
     "Market trends, regional conversion premiums, and live commodity news sentiment"
 )
 
-# Sidebar controls (used for Market & Real Trend)
-st.sidebar.header("Market Controls")
-commodity_choice = st.sidebar.selectbox(
-    "Select Commodity",
-    ["Copper", "Aluminum"],
-)
 
-timeframe_options = ["1M", "3M", "6M", "1Y", "2Y", "5Y", "Custom"]
-timeframe_choice = st.sidebar.selectbox(
-    "Time Range",
-    timeframe_options,
-    index=3,  # Default: 1Y
-)
-
-today = datetime.date.today()
-custom_start = today - datetime.timedelta(days=365)
-custom_end = today
-
-if timeframe_choice == "Custom":
-  st.sidebar.markdown("**Custom Date Range**")
-  custom_start = st.sidebar.date_input(
-      "Start Date",
-      value=today - datetime.timedelta(days=180),
-      max_value=today,
-  )
-  custom_end = st.sidebar.date_input(
-      "End Date",
-      value=today,
-      min_value=custom_start,
-      max_value=today,
-  )
-
-
-def get_sampling_interval(days_span: int) -> str:
-  """Automatically adjust sampling frequency based on time span."""
-  if days_span <= 45:
+def auto_sampling_interval(days_span: int) -> str:
+  """Use daily bars up to ~2 years so 1Y stays crisp and detailed."""
+  if days_span <= 740:
     return "1d"
-  elif days_span <= 400:
+  elif days_span <= 1850:
     return "1wk"
-  else:
-    return "1mo"
+  return "1mo"
 
 
-def resolve_range_and_interval(tf: str, start_dt: datetime.date, end_dt: datetime.date):
+def resolve_window(
+    timeframe: str, start_dt: datetime.date, end_dt: datetime.date
+):
+  today = datetime.date.today()
   preset_days = {
       "1M": 30,
       "3M": 90,
@@ -98,27 +68,19 @@ def resolve_range_and_interval(tf: str, start_dt: datetime.date, end_dt: datetim
       "2Y": 730,
       "5Y": 1825,
   }
-  if tf == "Custom":
+  if timeframe == "Custom":
+    if start_dt > end_dt:
+      start_dt, end_dt = end_dt, start_dt
     span = max((end_dt - start_dt).days, 1)
-    interval = get_sampling_interval(span)
-    return start_dt, end_dt + datetime.timedelta(days=1), interval, span
-  else:
-    span = preset_days[tf]
-    interval = get_sampling_interval(span)
-    return today - datetime.timedelta(days=span), today + datetime.timedelta(days=1), interval, span
-
-
-start_date, end_date, sampling_interval, total_days = resolve_range_and_interval(
-    timeframe_choice, custom_start, custom_end
-)
-
-st.sidebar.info(
-    f"Auto-adjusted sampling frequency: **{sampling_interval}** ({total_days} days)"
-)
+    return start_dt, end_dt + datetime.timedelta(days=1), span
+  span = preset_days[timeframe]
+  return today - datetime.timedelta(days=span), today + datetime.timedelta(days=1), span
 
 
 @st.cache_data(ttl=900)
-def fetch_price_history(ticker: str, start_d: datetime.date, end_d: datetime.date, interval: str):
+def fetch_price_history(
+    ticker: str, start_d: datetime.date, end_d: datetime.date, interval: str
+):
   try:
     df = yf.download(
         ticker,
@@ -143,7 +105,9 @@ def fetch_price_history(ticker: str, start_d: datetime.date, end_d: datetime.dat
 @st.cache_data(ttl=1800)
 def fetch_commodity_news(query: str, max_items: int = 6):
   encoded_q = urllib.parse.quote(query)
-  url = f"https://news.google.com/rss/search?q={encoded_q}&hl=en-US&gl=US&ceid=US:en"
+  url = (
+      f"https://news.google.com/rss/search?q={encoded_q}&hl=en-US&gl=US&ceid=US:en"
+  )
   req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
   with urllib.request.urlopen(req, timeout=10) as resp:
     xml_data = resp.read()
@@ -156,14 +120,30 @@ def fetch_commodity_news(query: str, max_items: int = 6):
     pub_el = item.find("pubDate")
     source_el = item.find("source")
 
-    title = title_el.text.strip() if title_el is not None and title_el.text else ""
+    raw_title = (
+        title_el.text.strip()
+        if title_el is not None and title_el.text
+        else ""
+    )
+    source = (
+        source_el.text.strip()
+        if source_el is not None and source_el.text
+        else "News"
+    )
+    if raw_title.endswith(f" - {source}"):
+      clean_title = raw_title[: -(len(source) + 3)].strip()
+    else:
+      clean_title = raw_title
+
     link = link_el.text.strip() if link_el is not None and link_el.text else ""
-    pub_date = pub_el.text.strip() if pub_el is not None and pub_el.text else ""
-    source = source_el.text.strip() if source_el is not None and source_el.text else "News"
-    if title:
+    pub_date = (
+        pub_el.text.strip() if pub_el is not None and pub_el.text else ""
+    )
+
+    if clean_title:
       items.append(
           {
-              "title": title,
+              "title": clean_title,
               "source": source,
               "published": pub_date,
               "link": link,
@@ -172,30 +152,63 @@ def fetch_commodity_news(query: str, max_items: int = 6):
   return items
 
 
-def score_headlines_sentiment(headlines: list[str]):
+def analyze_sentiment_and_brief(commodity: str, items: list[dict]):
   bullish_words = {
       "surge", "surges", "rally", "rallies", "gain", "gains", "rise", "rises",
       "high", "record", "shortage", "deficit", "tight", "squeeze", "demand",
-      "rebound", "bullish", "strong", "boost",
+      "rebound", "bullish", "strong", "boost", "climbs", "jumps",
   }
   bearish_words = {
       "fall", "falls", "drop", "drops", "slump", "plunge", "sink", "sinks",
       "low", "weak", "slowdown", "surplus", "glut", "bearish", "loss", "losses",
-      "concerns", "fears", "tariff", "tariffs", "drag",
+      "concerns", "fears", "tariff", "tariffs", "drag", "slides", "weighs",
   }
-  if not headlines:
-    return "Neutral / No Live Feed", 0
+  theme_keywords = {
+      "Inventories & Warehouses": {"inventory", "inventories", "stock", "stocks", "warehouse", "lme", "comex", "shfe"},
+      "Tariffs & Trade Policy": {"tariff", "tariffs", "duty", "duties", "trade", "import", "imports", "export", "exports"},
+      "Supply & Smelters": {"supply", "mine", "mining", "smelter", "smelters", "output", "production", "deficit", "shortage"},
+      "Demand & Macro": {"demand", "china", "industrial", "manufacturing", "economy", "economic", "growth"},
+  }
+
+  if not items:
+    return (
+        "Neutral / No Live Feed",
+        0,
+        f"No recent headlines were returned for {commodity}. Try refreshing later or check exchange feeds directly.",
+    )
 
   score = 0
-  for h in headlines:
-    tokens = {w.strip(".,:;!?()\"'").lower() for w in h.split()}
+  detected_themes = []
+  for art in items:
+    tokens = {
+        w.strip(".,:;!?()\"'“”‘’[]").lower() for w in art["title"].split()
+    }
     score += len(tokens & bullish_words) - len(tokens & bearish_words)
+    for theme, kw in theme_keywords.items():
+      if (tokens & kw) and theme not in detected_themes:
+        detected_themes.append(theme)
 
   if score > 1:
-    return "Bullish", score
+    label = "Bullish"
+    stance = "upward pressure and firmer tone across recent headlines"
   elif score < -1:
-    return "Bearish", score
-  return "Mixed / Neutral", score
+    label = "Bearish"
+    stance = "downward pressure or softer sentiment across recent headlines"
+  else:
+    label = "Mixed / Neutral"
+    stance = "balanced or conflicting signals across recent headlines"
+
+  themes_txt = (
+      ", ".join(detected_themes[:3])
+      if detected_themes
+      else "general market pricing and trading flows"
+  )
+  top_headline = items[0]["title"]
+  brief = (
+      f"**{commodity} Market Snapshot ({label}):** Recent coverage points to {stance}, "
+      f"centered around {themes_txt}. Key headline focus: *{top_headline}*."
+  )
+  return label, score, brief
 
 
 # Main Tabs
@@ -208,16 +221,78 @@ tab_market, tab_premiums, tab_sentiment = st.tabs(
 )
 
 # -------------------------------------------------------------------------
-# TAB 1: MARKET & REAL TREND
+# TAB 1: MARKET & REAL TREND (Self-contained controls + working Custom range)
 # -------------------------------------------------------------------------
 with tab_market:
+  today = datetime.date.today()
+  if "custom_start_dt" not in st.session_state:
+    st.session_state.custom_start_dt = today - datetime.timedelta(days=180)
+  if "custom_end_dt" not in st.session_state:
+    st.session_state.custom_end_dt = today
+
+  ctrl_c1, ctrl_c2, ctrl_c3 = st.columns([1.2, 1.3, 1.5])
+  with ctrl_c1:
+    commodity_choice = st.selectbox(
+        "Commodity",
+        ["Copper", "Aluminum"],
+        key="market_commodity",
+    )
+  with ctrl_c2:
+    timeframe_choice = st.selectbox(
+        "Time Range",
+        ["1M", "3M", "6M", "1Y", "2Y", "5Y", "Custom"],
+        index=3,  # Default: 1Y
+        key="market_timeframe",
+    )
+
+  if timeframe_choice == "Custom":
+    d_col1, d_col2 = st.columns(2)
+    with d_col1:
+      st.session_state.custom_start_dt = st.date_input(
+          "Start Date",
+          value=st.session_state.custom_start_dt,
+          max_value=today,
+          key="custom_start_picker",
+      )
+    with d_col2:
+      st.session_state.custom_end_dt = st.date_input(
+          "End Date",
+          value=max(st.session_state.custom_end_dt, st.session_state.custom_start_dt),
+          min_value=st.session_state.custom_start_dt,
+          max_value=today,
+          key="custom_end_picker",
+      )
+
+  start_date, end_date, total_days = resolve_window(
+      timeframe_choice,
+      st.session_state.custom_start_dt,
+      st.session_state.custom_end_dt,
+  )
+  default_freq = auto_sampling_interval(total_days)
+
+  with ctrl_c3:
+    freq_options = ["1d", "1wk", "1mo"]
+    sampling_interval = st.selectbox(
+        "Sampling Frequency",
+        freq_options,
+        index=freq_options.index(default_freq),
+        help="Auto-selected based on span (daily up to ~2Y); switch anytime.",
+        key="market_sampling_freq",
+    )
+
   ticker_map = {
       "Copper": "HG=F",
       "Aluminum": "ALI=F",
   }
   active_ticker = ticker_map[commodity_choice]
 
-  st.subheader(f"{commodity_choice} Price Trend ({timeframe_choice})")
+  range_label = (
+      f"{start_date.isoformat()} to {(end_date - datetime.timedelta(days=1)).isoformat()}"
+      if timeframe_choice == "Custom"
+      else timeframe_choice
+  )
+  st.subheader(f"{commodity_choice} Price Trend ({range_label})")
+
   df_hist = fetch_price_history(
       active_ticker, start_date, end_date, sampling_interval
   )
@@ -227,25 +302,28 @@ with tab_market:
     prev_val = float(df_hist["Close"].iloc[-2])
     first_val = float(df_hist["Close"].iloc[0])
     step_delta = latest_val - prev_val
-    period_pct = ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
+    period_pct = (
+        ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
+    )
 
-    c1, c2 = st.columns(2)
-    c3, c4 = st.columns(2)
-    c1.metric(
+    m1, m2 = st.columns(2)
+    m1.metric(
         label=f"Latest Quote ({active_ticker})",
         value=f"${latest_val:,.2f}",
         delta=f"{step_delta:+,.2f} vs prev bar",
     )
-    c2.metric(
-        label=f"Period Return ({timeframe_choice})",
+    m2.metric(
+        label=f"Period Return ({range_label})",
         value=f"{period_pct:+.2f}%",
     )
-    c3.metric(
+
+    m3, m4 = st.columns(2)
+    m3.metric(
         label="Sampling Frequency",
         value=sampling_interval,
     )
-    c4.metric(
-        label="Observations",
+    m4.metric(
+        label="Data Points",
         value=str(len(df_hist)),
     )
 
@@ -253,7 +331,7 @@ with tab_market:
         df_hist,
         x=df_hist.index,
         y="Close",
-        title=f"{commodity_choice} ({active_ticker}) — Interval: {sampling_interval}",
+        title=f"{commodity_choice} ({active_ticker}) — {sampling_interval} bars",
         labels={"index": "Date", "Close": "Price (USD)"},
     )
     fig.update_layout(
@@ -264,19 +342,19 @@ with tab_market:
   else:
     st.error(
         f"Live market data for {commodity_choice} ({active_ticker}) could not be retrieved "
-        f"for the selected range ({start_date} to {end_date}, interval {sampling_interval}). "
-        "Try another timeframe or check back when the exchange feed responds."
+        f"for {range_label} with interval '{sampling_interval}'. "
+        "Try another date range or sampling interval."
     )
 
 # -------------------------------------------------------------------------
-# TAB 2: CONVERSION PREMIUMS (No commodity dropdown here; shows EU vs America)
+# TAB 2: CONVERSION PREMIUMS (EU vs America + Volume-Ranked Suppliers)
 # -------------------------------------------------------------------------
 with tab_premiums:
   st.subheader("Regional Conversion Premiums & Volume-Ranked Suppliers")
   st.markdown(
-      "Conversion premiums reflect fabrication, extrusion, rolling, energy, and compliance costs "
-      "on top of base metal benchmarks. Values differ across **EU** and **America** due to energy "
-      "costs, mill capacity, regional premiums, and trade rules."
+      "Conversion premiums reflect fabrication, rolling, extrusion, energy, and compliance costs "
+      "added on top of base metal benchmarks. Ranges differ between **EU** and **America** due to "
+      "power costs, mill scale, regional premiums, and trade rules."
   )
 
   st.markdown("### 1. Conversion Premium Benchmarks: EU vs. America (USD / MT)")
@@ -339,13 +417,13 @@ with tab_premiums:
   st.dataframe(aluminum_suppliers, use_container_width=True, hide_index=True)
 
 # -------------------------------------------------------------------------
-# TAB 3: SENTIMENT & MARKET NEWS
+# TAB 3: SENTIMENT & MARKET NEWS (Situation brief + summaries/links)
 # -------------------------------------------------------------------------
 with tab_sentiment:
   st.subheader("Commodity Sentiment & Live Market News")
   st.markdown(
-      "Click the button below to fetch current market headlines for **Copper** and **Aluminum** "
-      "and evaluate headline sentiment and key market drivers."
+      "Fetch live headlines for **Copper** and **Aluminum** to view headline sentiment, "
+      "a short market situation summary, and source links."
   )
 
   fetch_btn = st.button(
@@ -356,39 +434,49 @@ with tab_sentiment:
 
   if fetch_btn:
     with st.spinner("Fetching live market news for Copper and Aluminum..."):
-      copper_news = fetch_commodity_news("copper market price LME COMEX", max_items=5)
-      aluminum_news = fetch_commodity_news("aluminum market price LME premium", max_items=5)
+      copper_news = fetch_commodity_news(
+          "copper market price LME COMEX", max_items=5
+      )
+      aluminum_news = fetch_commodity_news(
+          "aluminum market price LME premium", max_items=5
+      )
 
     col_cu, col_al = st.columns(2)
 
     with col_cu:
       st.markdown("### Copper")
-      cu_sentiment, cu_score = score_headlines_sentiment(
-          [n["title"] for n in copper_news]
+      cu_sentiment, cu_score, cu_brief = analyze_sentiment_and_brief(
+          "Copper", copper_news
       )
       st.metric("Headline Sentiment", cu_sentiment, f"Score: {cu_score:+d}")
+      st.info(cu_brief)
       if copper_news:
         for art in copper_news:
           pub_str = f" — *{art['published']}*" if art["published"] else ""
           if art["link"]:
-            st.markdown(f"- [{art['title']}]({art['link']}) ({art['source']}){pub_str}")
+            st.markdown(
+                f"- [{art['title']}]({art['link']}) ({art['source']}){pub_str}"
+            )
           else:
             st.markdown(f"- {art['title']} ({art['source']}){pub_str}")
       else:
-        st.info("No live copper headlines returned right now.")
+        st.caption("No live copper headlines returned right now.")
 
     with col_al:
       st.markdown("### Aluminum")
-      al_sentiment, al_score = score_headlines_sentiment(
-          [n["title"] for n in aluminum_news]
+      al_sentiment, al_score, al_brief = analyze_sentiment_and_brief(
+          "Aluminum", aluminum_news
       )
       st.metric("Headline Sentiment", al_sentiment, f"Score: {al_score:+d}")
+      st.info(al_brief)
       if aluminum_news:
         for art in aluminum_news:
           pub_str = f" — *{art['published']}*" if art["published"] else ""
           if art["link"]:
-            st.markdown(f"- [{art['title']}]({art['link']}) ({art['source']}){pub_str}")
+            st.markdown(
+                f"- [{art['title']}]({art['link']}) ({art['source']}){pub_str}"
+            )
           else:
             st.markdown(f"- {art['title']} ({art['source']}){pub_str}")
       else:
-        st.info("No live aluminum headlines returned right now.")
+        st.caption("No live aluminum headlines returned right now.")
