@@ -181,14 +181,4 @@ def explain_article_simply(metal_name: str, article: dict) -> str:
   }
   down_words = {
       "fall", "falls", "drop", "drops", "slump", "plunge", "sink", "sinks",
-      "low", "weak", "slowdown", "surplus", "glut", "bearish", "loss", "losses",
-      "concerns", "fears", "drag", "slides", "weighs",
-  }
-
-  has_up = bool(tokens & up_words)
-  has_down = bool(tokens & down_words)
-
-  if has_up and not has_down:
-    price_part = f"The price of {metal_name.lower()} is going up (or facing pressure to become more expensive)"
-  elif has_down and not has_up:
-    price_part = f"The price of {metal_name.lower()} is going down (or facing pressure to become cheaper
+      "low", "weak
