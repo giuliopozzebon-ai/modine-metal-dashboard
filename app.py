@@ -15,7 +15,7 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# Mobile-friendly styling with smaller metric font
+# Mobile-friendly styling with compact metric font
 st.markdown(
     """
     <style>
@@ -46,8 +46,20 @@ st.markdown(
 
 st.title("📈 Copper & Aluminum Market Intelligence")
 st.caption(
-    "Market trends, regional conversion premiums, and live commodity news sentiment"
+    "Market trends, base + conversion premium charts, regional premiums, and live news sentiment"
 )
+
+# Benchmark conversion premium midpoints ($/MT) by commodity, region, and product form
+CONVERSION_PREMIUM_CONFIG = {
+    "Copper": {
+        "Smooth / Plain Copper Tubes": {"EU": 1150.0, "America": 950.0, "range_EU": "$950 – $1,350", "range_America": "$750 – $1,150"},
+        "Inner-Grooved / Precision Tubes": {"EU": 1475.0, "America": 1225.0, "range_EU": "$1,250 – $1,700", "range_America": "$1,000 – $1,450"},
+    },
+    "Aluminum": {
+        "Heat Exchanger Fin Stock / Strip": {"EU": 875.0, "America": 800.0, "range_EU": "$700 – $1,050", "range_America": "$650 – $950"},
+        "Microchannel / Extruded Profiles": {"EU": 1775.0, "America": 1600.0, "range_EU": "$1,450 – $2,100", "range_America": "$1,300 – $1,900"},
+    },
+}
 
 
 def auto_sampling_interval(days_span: int) -> str:
@@ -59,31 +71,6 @@ def auto_sampling_interval(days_span: int) -> str:
   return "1mo"
 
 
-def resolve_window(
-    timeframe: str, start_dt: datetime.date, end_dt: datetime.date
-):
-  today = datetime.date.today()
-  preset_days = {
-      "1M": 30,
-      "3M": 90,
-      "6M": 180,
-      "1Y": 365,
-      "2Y": 730,
-      "5Y": 1825,
-  }
-  if timeframe == "Custom":
-    if start_dt > end_dt:
-      start_dt, end_dt = end_dt, start_dt
-    span = max((end_dt - start_dt).days, 1)
-    return start_dt, end_dt + datetime.timedelta(days=1), span
-  span = preset_days[timeframe]
-  return (
-      today - datetime.timedelta(days=span),
-      today + datetime.timedelta(days=1),
-      span,
-  )
-
-
 @st.cache_data(ttl=900)
 def fetch_price_history(
     ticker: str, start_d: datetime.date, end_d: datetime.date, interval: str
@@ -92,7 +79,7 @@ def fetch_price_history(
     df = yf.download(
         ticker,
         start=start_d.isoformat(),
-        end=end_d.isoformat(),
+        end=(end_d + datetime.timedelta(days=1)).isoformat(),
         interval=interval,
         progress=False,
         auto_adjust=True,
@@ -182,7 +169,6 @@ def compute_monthly_news_delta(items: list[dict]) -> tuple[int, str]:
     }
     score += len(tokens & up_words) - len(tokens & down_words)
 
-  # Clamp shift to a realistic +/- $120/MT monthly news estimate
   shift = max(-120, min(120, score * 25))
   if shift > 0:
     direction = f"+${shift}/MT upward news pressure"
@@ -204,80 +190,68 @@ def analyze_sentiment_and_brief(commodity: str, items: list[dict]):
       "low", "weak", "slowdown", "surplus", "glut", "bearish", "loss", "losses",
       "concerns", "fears", "tariff", "tariffs", "drag", "slides", "weighs",
   }
-  theme_map = {
-      "Inventories & Warehouses": (
+  cause_buckets = [
+      (
           {"inventory", "inventories", "stock", "stocks", "warehouse", "lme", "comex", "shfe"},
-          "exchange inventories and warehouse stock moves",
+          "• **Stocks & Warehouses:** Changes in exchange inventories and regional warehouse availability are shifting short-term tightness.",
       ),
-      "Tariffs & Trade Policy": (
+      (
           {"tariff", "tariffs", "duty", "duties", "trade", "import", "imports", "export", "exports"},
-          "trade policies, import/export flows, and tariffs",
+          "• **Trade & Tariffs:** Import/export flows and tariff headlines are affecting cross-border arbitrage and regional premiums.",
       ),
-      "Supply & Smelters": (
-          {"supply", "mine", "mining", "smelter", "smelters", "output", "production", "deficit", "shortage"},
-          "mine/smelter supply conditions and availability",
+      (
+          {"supply", "mine", "mining", "smelter", "smelters", "output", "production", "deficit", "shortage", "disruption"},
+          "• **Supply & Operations:** Mining output, smelter run rates, or operational disruptions are tightening or easing physical supply.",
       ),
-      "Demand & Macro": (
-          {"demand", "china", "industrial", "manufacturing", "economy", "economic", "growth", "fed", "rate", "rates"},
-          "industrial demand, macro data, and interest rate expectations",
+      (
+          {"demand", "china", "industrial", "manufacturing", "economy", "economic", "growth", "fed", "rate", "rates", "dollar"},
+          "• **Demand & Macro:** Industrial activity, manufacturing orders, currency moves, and rate expectations are shaping buyer appetite.",
       ),
-  }
+  ]
 
   if not items:
     return (
         "Neutral / No Live Feed",
         0,
-        f"Right now there are no recent news headlines available for {commodity}. "
-        "This means there is no fresh media signal to judge whether buyers or sellers are pushing the market. "
-        "Try clicking the button again later to check for updated articles.",
+        f"There are currently no recent headlines for **{commodity}**, so there is no fresh news signal to explain current price moves. Try clicking the button again in a few minutes.",
     )
 
   score = 0
-  found_explanations = []
+  matched_causes = []
   for art in items:
     tokens = {
         w.strip(".,:;!?()\"'“”‘’[]").lower() for w in art["title"].split()
     }
     score += len(tokens & bullish_words) - len(tokens & bearish_words)
-    for _, (kw, desc) in theme_map.items():
-      if (tokens & kw) and desc not in found_explanations:
-        found_explanations.append(desc)
+    for kw_set, explanation in cause_buckets:
+      if (tokens & kw_set) and explanation not in matched_causes:
+        matched_causes.append(explanation)
 
   if score > 1:
     label = "Bullish"
-    plain_tone = (
-        f"Overall, recent news on {commodity} sounds positive or supportive for prices, "
-        "meaning headlines more often point to firmer demand, tighter supply, or upward price moves."
+    overview = (
+        f"Recent headlines for **{commodity}** lean **positive (bullish)**: news flow points more toward firmer buying interest, tighter supply conditions, or upward price momentum."
     )
   elif score < -1:
     label = "Bearish"
-    plain_tone = (
-        f"Overall, recent news on {commodity} sounds cautious or negative for prices, "
-        "meaning headlines more often point to softer demand, rising stocks, or downward price pressure."
+    overview = (
+        f"Recent headlines for **{commodity}** lean **negative (bearish)**: news flow points more toward softer demand, ample supply/stocks, or downward pressure on prices."
     )
   else:
     label = "Mixed / Neutral"
-    plain_tone = (
-        f"Overall, recent news on {commodity} is mixed or balanced, "
-        "with some stories pointing to strength and others pointing to caution or pullback."
+    overview = (
+        f"Recent headlines for **{commodity}** are **mixed**: some stories point to supportive factors while others highlight headwinds or caution, keeping near-term direction balanced."
     )
 
-  if found_explanations:
-    drivers_text = (
-        f"The main topics driving the stories are {', '.join(found_explanations[:3])}."
-    )
-  else:
-    drivers_text = (
-        "The headlines focus mostly on day-to-day price action and market trading rather than one single theme."
-    )
+  if not matched_causes:
+    matched_causes = [
+        "• **Market Positioning & Pricing:** Headlines focus mainly on near-term price swings, futures positioning, and routine market commentary."
+    ]
 
-  top_story = f'A key recent headline is: "{items[0]["title"]}" ({items[0]["source"]}).'
-
-  detailed_brief = (
-      f"{plain_tone} {drivers_text} {top_story} "
-      "Use the links below to read the full articles and see the exact context behind each move."
-  )
-  return label, score, detailed_brief
+  causes_block = "\n".join(matched_causes)
+  lead_story = f'**Key recent story:** "{items[0]["title"]}" ({items[0]["source"]}).'
+  detailed_summary = f"{overview}\n\n**Main causes mentioned in the news:**\n{causes_block}\n\n{lead_story}"
+  return label, score, detailed_summary
 
 
 def render_commodity_block(
@@ -300,7 +274,6 @@ def render_commodity_block(
         ((latest_val - first_val) / first_val) * 100 if first_val else 0.0
     )
 
-    # Latest Quote and Period Return side-by-side, chart below
     m_left, m_right = st.columns(2)
     m_left.metric(
         label="Latest Quote",
@@ -327,79 +300,138 @@ def render_commodity_block(
   else:
     st.error(
         f"Live market data for {commodity_name} ({ticker}) could not be retrieved "
-        f"for {range_label}. Try another date range or sampling interval."
+        f"for {range_label}. Try another start/end date or sampling interval."
+    )
+
+
+def render_combined_premium_chart(
+    commodity_name: str,
+    ticker: str,
+    premium_val: float,
+    region_label: str,
+    product_label: str,
+    start_d: datetime.date,
+    end_d: datetime.date,
+    interval: str,
+):
+  st.markdown(
+      f"### {commodity_name} — Base + Conversion Premium ({region_label})"
+  )
+  st.caption(
+      f"Product: **{product_label}** | Added Conversion Premium: **+${premium_val:,.0f} / MT**"
+  )
+
+  df_hist = fetch_price_history(ticker, start_d, end_d, interval)
+  if df_hist is not None and len(df_hist) >= 2:
+    df_comb = df_hist.copy()
+    df_comb["Base Price"] = df_comb["Close"]
+    df_comb["Price + Conversion Premium"] = df_comb["Close"] + premium_val
+
+    latest_comb = float(df_comb["Price + Conversion Premium"].iloc[-1])
+    prev_comb = float(df_comb["Price + Conversion Premium"].iloc[-2])
+    first_comb = float(df_comb["Price + Conversion Premium"].iloc[0])
+    comb_delta = latest_comb - prev_comb
+    comb_pct = (
+        ((latest_comb - first_comb) / first_comb) * 100 if first_comb else 0.0
+    )
+
+    c_l, c_r = st.columns(2)
+    c_l.metric(
+        label="Latest Base + Premium",
+        value=f"${latest_comb:,.2f}",
+        delta=f"{comb_delta:+,.2f}",
+    )
+    c_r.metric(
+        label="Period Change (Base + Premium)",
+        value=f"{comb_pct:+.2f}%",
+    )
+
+    fig = px.line(
+        df_comb,
+        x=df_comb.index,
+        y=["Price + Conversion Premium", "Base Price"],
+        title=f"{commodity_name}: Base vs. Base + Conversion Premium ({region_label})",
+        labels={"index": "Date", "value": "USD / MT", "variable": "Series"},
+    )
+    fig.update_layout(
+        margin=dict(l=10, r=10, t=45, b=10),
+        hovermode="x unified",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="left", x=0),
+    )
+    st.plotly_chart(fig, use_container_width=True)
+  else:
+    st.error(
+        f"Live market data for {commodity_name} ({ticker}) could not be retrieved "
+        f"for {start_d.isoformat()} to {end_d.isoformat()}."
     )
 
 
 # Main Tabs
-tab_market, tab_premiums, tab_sentiment = st.tabs(
+tab_market, tab_combined, tab_premiums, tab_sentiment = st.tabs(
     [
         "📊 Market & Real Trend",
+        "➕ Price + Conversion Premium",
         "🏭 Conversion Premiums",
         "📰 Sentiment & Market News",
     ]
 )
 
+today = datetime.date.today()
+if "mkt_start_dt" not in st.session_state:
+  st.session_state.mkt_start_dt = today - datetime.timedelta(days=365)
+if "mkt_end_dt" not in st.session_state:
+  st.session_state.mkt_end_dt = today
+
+
+def _apply_preset_range(days_back: int):
+  st.session_state.mkt_end_dt = datetime.date.today()
+  st.session_state.mkt_start_dt = datetime.date.today() - datetime.timedelta(
+      days=days_back
+  )
+
+
 # -------------------------------------------------------------------------
-# TAB 1: MARKET & REAL TREND
+# TAB 1: MARKET & REAL TREND (Start & End date pickers + auto frequency)
 # -------------------------------------------------------------------------
 with tab_market:
-  today = datetime.date.today()
-  if "custom_start_dt" not in st.session_state:
-    st.session_state.custom_start_dt = today - datetime.timedelta(days=180)
-  if "custom_end_dt" not in st.session_state:
-    st.session_state.custom_end_dt = today
+  st.markdown("**Quick Presets (optional):**")
+  p1, p2, p3, p4 = st.columns(4)
+  if p1.button("1M", key="preset_1m", use_container_width=True):
+    _apply_preset_range(30)
+    st.rerun()
+  if p2.button("3M", key="preset_3m", use_container_width=True):
+    _apply_preset_range(90)
+    st.rerun()
+  if p3.button("6M", key="preset_6m", use_container_width=True):
+    _apply_preset_range(180)
+    st.rerun()
+  if p4.button("1Y", key="preset_1y", use_container_width=True):
+    _apply_preset_range(365)
+    st.rerun()
 
-  ctrl_c1, ctrl_c2 = st.columns(2)
-  with ctrl_c1:
-    timeframe_choice = st.selectbox(
-        "Time Range",
-        ["1M", "3M", "6M", "1Y", "2Y", "5Y", "Custom"],
-        index=3,  # Default: 1Y
-        key="shared_timeframe",
+  d_col1, d_col2 = st.columns(2)
+  with d_col1:
+    start_date = st.date_input(
+        "Start Date",
+        value=st.session_state.mkt_start_dt,
+        max_value=today,
+        key="mkt_start_input",
+    )
+  with d_col2:
+    end_date = st.date_input(
+        "End Date",
+        value=max(st.session_state.mkt_end_dt, start_date),
+        min_value=start_date,
+        max_value=today,
+        key="mkt_end_input",
     )
 
-  if timeframe_choice == "Custom":
-    d_col1, d_col2 = st.columns(2)
-    with d_col1:
-      st.session_state.custom_start_dt = st.date_input(
-          "Start Date",
-          value=st.session_state.custom_start_dt,
-          max_value=today,
-          key="custom_start_picker",
-      )
-    with d_col2:
-      st.session_state.custom_end_dt = st.date_input(
-          "End Date",
-          value=max(
-              st.session_state.custom_end_dt, st.session_state.custom_start_dt
-          ),
-          min_value=st.session_state.custom_start_dt,
-          max_value=today,
-          key="custom_end_picker",
-      )
+  st.session_state.mkt_start_dt = start_date
+  st.session_state.mkt_end_dt = end_date
 
-  start_date, end_date, total_days = resolve_window(
-      timeframe_choice,
-      st.session_state.custom_start_dt,
-      st.session_state.custom_end_dt,
-  )
-  default_freq = auto_sampling_interval(total_days)
-
-  with ctrl_c2:
-    freq_options = ["1d", "1wk", "1mo"]
-    sampling_interval = st.selectbox(
-        "Sampling Frequency",
-        freq_options,
-        index=freq_options.index(default_freq),
-        key="shared_sampling_freq",
-    )
-
-  range_label = (
-      f"{start_date.isoformat()} to {(end_date - datetime.timedelta(days=1)).isoformat()}"
-      if timeframe_choice == "Custom"
-      else timeframe_choice
-  )
+  span_days = max((end_date - start_date).days, 1)
+  sampling_interval = auto_sampling_interval(span_days)
+  range_label = f"{start_date.isoformat()} → {end_date.isoformat()}"
 
   render_commodity_block(
       "Copper", "HG=F", start_date, end_date, sampling_interval, range_label
@@ -410,7 +442,79 @@ with tab_market:
   )
 
 # -------------------------------------------------------------------------
-# TAB 2: CONVERSION PREMIUMS (EU vs America + Monthly News Estimate)
+# TAB 2: PRICE + CONVERSION PREMIUM (Two charts: Copper and Aluminum)
+# -------------------------------------------------------------------------
+with tab_combined:
+  st.subheader("Commodity Price + Conversion Premium")
+  st.markdown(
+      "Each chart adds the selected **Conversion Premium** to the commodity market price over your chosen **Start Date** and **End Date**."
+  )
+
+  comb_c1, comb_c2, comb_c3 = st.columns(3)
+  with comb_c1:
+    comb_region = st.selectbox(
+        "Region", ["EU", "America"], key="comb_region_sel"
+    )
+  with comb_c2:
+    comb_start = st.date_input(
+        "Start Date",
+        value=st.session_state.mkt_start_dt,
+        max_value=today,
+        key="comb_start_input",
+    )
+  with comb_c3:
+    comb_end = st.date_input(
+        "End Date",
+        value=max(st.session_state.mkt_end_dt, comb_start),
+        min_value=comb_start,
+        max_value=today,
+        key="comb_end_input",
+    )
+
+  p_sel1, p_sel2 = st.columns(2)
+  with p_sel1:
+    cu_product = st.selectbox(
+        "Copper Product Form",
+        list(CONVERSION_PREMIUM_CONFIG["Copper"].keys()),
+        key="comb_cu_prod",
+    )
+  with p_sel2:
+    al_product = st.selectbox(
+        "Aluminum Product Form",
+        list(CONVERSION_PREMIUM_CONFIG["Aluminum"].keys()),
+        key="comb_al_prod",
+    )
+
+  comb_span_days = max((comb_end - comb_start).days, 1)
+  comb_interval = auto_sampling_interval(comb_span_days)
+
+  cu_prem_val = CONVERSION_PREMIUM_CONFIG["Copper"][cu_product][comb_region]
+  al_prem_val = CONVERSION_PREMIUM_CONFIG["Aluminum"][al_product][comb_region]
+
+  render_combined_premium_chart(
+      "Copper",
+      "HG=F",
+      cu_prem_val,
+      comb_region,
+      cu_product,
+      comb_start,
+      comb_end,
+      comb_interval,
+  )
+  st.divider()
+  render_combined_premium_chart(
+      "Aluminum",
+      "ALI=F",
+      al_prem_val,
+      comb_region,
+      al_product,
+      comb_start,
+      comb_end,
+      comb_interval,
+  )
+
+# -------------------------------------------------------------------------
+# TAB 3: CONVERSION PREMIUMS (EU vs America + Monthly News Estimate)
 # -------------------------------------------------------------------------
 with tab_premiums:
   st.subheader("Regional Conversion Premiums & Volume-Ranked Suppliers")
@@ -436,7 +540,6 @@ with tab_premiums:
   )
 
   def adjust_range(rng_str: str, shift: int) -> str:
-    # rng_str format: "$950 – $1,350"
     parts = rng_str.replace("$", "").replace(",", "").split("–")
     low_v = max(0, int(parts[0].strip()) + shift)
     high_v = max(low_v + 50, int(parts[1].strip()) + shift)
@@ -513,13 +616,13 @@ with tab_premiums:
   st.dataframe(aluminum_suppliers, use_container_width=True, hide_index=True)
 
 # -------------------------------------------------------------------------
-# TAB 3: SENTIMENT & MARKET NEWS (Plain, longer explanation + links)
+# TAB 4: SENTIMENT & MARKET NEWS (Clear cause-driven summary + links)
 # -------------------------------------------------------------------------
 with tab_sentiment:
   st.subheader("Commodity Sentiment & Live Market News")
   st.markdown(
       "Click the button below to fetch recent headlines for **Copper** and **Aluminum**, "
-      "read a clear plain-language summary of what is happening, and open the source articles."
+      "read an easy-to-follow explanation of what is happening and why, and open the source articles."
   )
 
   fetch_btn = st.button(
